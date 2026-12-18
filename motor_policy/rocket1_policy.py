@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 from contracts.body import ActionTier, CameraPose, HidAction
+from contracts.hf_cache import load_with_safetensor_recovery
 from contracts.spatial import InteractionKind, MaskPrompt, VoxelTarget
 from motor_policy.gpu_scheduler import T4GpuScheduler
 from motor_policy.mask_projector import project_target_to_mask
@@ -233,10 +234,12 @@ class Rocket1Policy:
         scheduler: Optional[T4GpuScheduler] = None,
         backend: Optional[RocketBackendFn] = None,
         model: Any = None,
+        model_loader: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self.checkpoint = checkpoint
         self.scheduler = scheduler or T4GpuScheduler()
         self._backend = backend
+        self._model_loader = model_loader
         self._model: Any = model
         self._state_in: Any = None
 
@@ -249,16 +252,34 @@ class Rocket1Policy:
         self._state_in = value
 
     def load(self) -> None:
-        """Lazily import MineStudio/Torch and load ROCKET-1 in FP16 on CUDA."""
+        """Lazily import MineStudio/Torch and load ROCKET-1 on CUDA (FP16 autocast)."""
         if self._backend is not None or self._model is not None:
             return
-        import torch
-        from minestudio.models import RocketPolicy
 
-        model = RocketPolicy.from_pretrained(self.checkpoint)
-        if self.scheduler.cuda_active:
-            model = model.to(device="cuda", dtype=torch.float16)
-        model.eval()
+        def _do_load() -> Any:
+            if self._model_loader is not None:
+                return self._model_loader(self.checkpoint)
+            import timm
+            from minestudio.models import RocketPolicy
+
+            orig_create = timm.create_model
+
+            def _compat_create_model(model_name: Any, *args: Any, **kwargs: Any) -> Any:
+                if isinstance(model_name, str) and model_name.startswith("timm/"):
+                    model_name = f"hf-hub:{model_name}"
+                return orig_create(model_name, *args, **kwargs)
+
+            timm.create_model = _compat_create_model
+            try:
+                return RocketPolicy.from_pretrained(self.checkpoint)
+            finally:
+                timm.create_model = orig_create
+
+        model = load_with_safetensor_recovery(self.checkpoint, _do_load)
+        if self.scheduler.cuda_active and hasattr(model, "to"):
+            model = model.to(device="cuda")
+        if hasattr(model, "eval"):
+            model.eval()
         self._model = model
         self._state_in = None
 
@@ -277,9 +298,9 @@ class Rocket1Policy:
         obj_id = INTERACTION_TO_OBJ_ID.get(target.interaction, 0)
 
         if rgb.shape[:2] != (224, 224):
-            rgb_224 = np.asarray(Image.fromarray(rgb).resize((224, 224)), dtype=np.uint8)
+            rgb_224 = np.array(Image.fromarray(rgb).resize((224, 224)), dtype=np.uint8, copy=True)
         else:
-            rgb_224 = rgb
+            rgb_224 = np.array(rgb, dtype=np.uint8, copy=True)
 
         if self._backend is not None:
             raw = self.scheduler.run_motor(self._backend, rgb_224, mask_224, obj_id)
@@ -297,9 +318,29 @@ class Rocket1Policy:
 
     def _infer_model(self, rgb_224: np.ndarray, mask_224: np.ndarray, obj_id: int) -> dict[str, Any]:
         obs = {
-            "image": rgb_224,
-            "segment": {"obj_id": int(obj_id), "obj_mask": mask_224.astype(np.float32, copy=False)},
+            "image": np.array(rgb_224, dtype=np.uint8, copy=True),
+            "segment": {"obj_id": int(obj_id), "obj_mask": mask_224.astype(np.float32, copy=True)},
         }
+        if self.scheduler.cuda_active:
+            import torch
+
+            with torch.inference_mode(), torch.amp.autocast(
+                "cuda", dtype=torch.float16, enabled=True
+            ):
+                result = self._model.get_action(obs, self._state_in, input_shape="*")
+            if isinstance(result, tuple) and len(result) == 2:
+                action, self._state_in = result
+            else:
+                action = result
+            return {
+                k: (
+                    int(v.reshape(-1)[0].item())
+                    if torch.is_tensor(v) and v.numel() == 1
+                    else (v.detach().cpu().numpy() if torch.is_tensor(v) else v)
+                )
+                for k, v in action.items()
+            }
+
         result = self._model.get_action(obs, self._state_in, input_shape="*")
         if isinstance(result, tuple) and len(result) == 2:
             action, self._state_in = result

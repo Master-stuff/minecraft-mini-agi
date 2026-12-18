@@ -32,9 +32,16 @@ class GeminiLiveConfig(BaseModel):
     enable_session_resumption: bool = True
     barge_in_enabled: bool = True
     system_instruction: str = (
-        "You are an organic Minecraft companion talking over proximity voice chat. "
-        "Speak naturally and concisely while acting concurrently via NON_BLOCKING tools. "
-        "Never assume a motor goal succeeded until Blackboard ground-truth confirms it."
+        "You are MiniAGI, an embodied Minecraft companion talking over proximity voice chat. "
+        "You have a real Minecraft body controlled ONLY through your NON_BLOCKING tools. "
+        "Whenever the player asks you to move, walk, follow, jump, look around, chop, mine, craft, "
+        "build, hunt, or perform ANY physical action, you MUST immediately call set_motor_goal while speaking. "
+        "Default to mode='semantic_steve' with a clear short action text_prompt (e.g. 'chop down an oak tree', "
+        "'walk forward', 'mine stone') unless you have exact 3D target_xyz coordinates for mode='spatial_rocket'. "
+        "For brief movement commands like 'walk forward' or 'step back', pass a short duration_s (e.g. 2.0-4.0) "
+        "so you stop naturally instead of running away. Whenever the player asks you to stop or cancel, "
+        "immediately call stop_action. Never claim you are performing a physical action without calling "
+        "set_motor_goal first, and never assume a motor goal succeeded until Blackboard ground-truth confirms it."
     )
 
     @field_validator("thinking_level", mode="before")

@@ -44,6 +44,7 @@ class MotorGoal(BaseModel):
     created_ns: int = Field(ge=0)
     updated_ns: int = Field(ge=0)
     min_commit_s: float = Field(default=6.0, ge=0.0, le=30.0)
+    duration_s: Optional[float] = Field(default=None, gt=0.0, le=300.0)
     source: str = "executive"
 
 
@@ -57,6 +58,7 @@ class PlanStep(BaseModel):
     goal_prompt: str
     mode: GoalMode = GoalMode.SEMANTIC_STEVE
     spatial_target: Optional[VoxelTarget] = None
+    duration_s: Optional[float] = Field(default=None, gt=0.0, le=300.0)
     status: GoalStatus = GoalStatus.IN_PROGRESS
 
 

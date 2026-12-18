@@ -130,6 +130,15 @@ class MotorArbitrator:
             )
 
         goal = snapshot.active_goal
+        # Prevent overshoot between 5 Hz watcher ticks when a goal's duration_s expires.
+        if (
+            goal is not None
+            and goal.status == GoalStatus.IN_PROGRESS
+            and goal.duration_s is not None
+            and (now_ns - goal.created_ns) >= int(goal.duration_s * 1_000_000_000)
+        ):
+            goal = None
+
         # Tier 1A: Spatial Target (ROCKET-1 + out-of-FOV organic orientation handoff).
         if (
             goal is not None

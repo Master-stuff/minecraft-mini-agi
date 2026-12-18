@@ -4,6 +4,11 @@ from contracts.blackboard import BlackboardSnapshot, LoopLatencyMetrics
 from contracts.body import ActionTier, BodyTelemetry, CameraPose, FrameMeta, HidAction
 from contracts.clock import ManualClock, MonotonicClock, SystemMonotonicClock
 from contracts.goals import ExecutionPlan, GoalMode, GoalStatus, MotorGoal, PlanStep
+from contracts.hf_cache import (
+    is_safetensor_corruption_error,
+    load_with_safetensor_recovery,
+    purge_hf_model_cache,
+)
 from contracts.interrupts import InterruptKind, InterruptSeverity, UrgentInterrupt
 from contracts.ipc import (
     DEPTH_BYTES,
@@ -66,8 +71,11 @@ __all__ = [
     "VoiceActivityEvent",
     "VoicePcmChunk",
     "VoxelTarget",
+    "is_safetensor_corruption_error",
+    "load_with_safetensor_recovery",
     "pack_ipc_message",
     "pack_slot_header",
+    "purge_hf_model_cache",
     "unpack_ipc_header",
     "unpack_slot_header",
 ]

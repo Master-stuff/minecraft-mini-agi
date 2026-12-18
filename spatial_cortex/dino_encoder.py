@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-import logging
 import math
-import os
-import shutil
-from pathlib import Path
 from typing import Any, Callable, Optional
 
 import numpy as np
@@ -14,74 +10,15 @@ from PIL import Image
 
 from contracts.body import CameraPose
 from contracts.clock import MonotonicClock
+from contracts.hf_cache import (
+    is_safetensor_corruption_error as _is_safetensor_corruption_error,
+    load_with_safetensor_recovery,
+    purge_hf_model_cache as _purge_hf_model_cache,
+)
 from spatial_cortex.depth_unprojector import _camera_basis, linearize_gl_depth
 from spatial_cortex.voxel_map import OCCUPIED, LocalVoxelMap
 
 DinoBackendFn = Callable[[np.ndarray], np.ndarray]
-
-logger = logging.getLogger(__name__)
-
-
-def _is_safetensor_corruption_error(exc: BaseException) -> bool:
-    """Detect SafetensorError or header corruption across exception cause/context chains."""
-    seen: set[int] = set()
-    cur: Optional[BaseException] = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        if type(cur).__name__ == "SafetensorError":
-            return True
-        msg = str(cur).lower()
-        if (
-            "safetensor" in msg
-            or "header too large" in msg
-            or "deserializing header" in msg
-        ):
-            return True
-        cur = cur.__cause__ or cur.__context__
-    return False
-
-
-def _purge_hf_model_cache(model_name: str) -> list[Path]:
-    """Delete potentially corrupted HuggingFace cache directories matching ``model_name``."""
-    raw_roots: list[Path] = []
-    hub_cache = os.getenv("HUGGINGFACE_HUB_CACHE")
-    if hub_cache:
-        raw_roots.append(Path(hub_cache))
-    hf_home = os.getenv("HF_HOME")
-    if hf_home:
-        raw_roots.append(Path(hf_home) / "hub")
-        raw_roots.append(Path(hf_home))
-    raw_roots.append(Path.home() / ".cache" / "huggingface" / "hub")
-
-    roots: list[Path] = []
-    seen_roots: set[Path] = set()
-    for r in raw_roots:
-        resolved = r.expanduser().resolve(strict=False)
-        if resolved not in seen_roots:
-            seen_roots.add(resolved)
-            roots.append(resolved)
-
-    normalized_full = model_name.replace("/", "--").lower()
-    base_token = model_name.split("/")[-1].split(".", 1)[0].lower()
-    tokens = {t for t in (normalized_full, base_token) if t}
-
-    purged: list[Path] = []
-    for root in roots:
-        if not root.is_dir():
-            continue
-        search_dirs = [root]
-        locks_dir = root / ".locks"
-        if locks_dir.is_dir():
-            search_dirs.append(locks_dir)
-        for parent in search_dirs:
-            for entry in parent.iterdir():
-                if not entry.is_dir() or not entry.name.startswith("models--"):
-                    continue
-                lname = entry.name.lower()
-                if any(tok in lname for tok in tokens):
-                    shutil.rmtree(entry, ignore_errors=True)
-                    purged.append(entry)
-    return purged
 
 
 class DinoV2SpatialEncoder:
@@ -109,26 +46,16 @@ class DinoV2SpatialEncoder:
         if self._backend is not None or self._model is not None:
             return
 
-        if self._model_loader is None:
-            import timm
+        def _do_load() -> Any:
+            if self._model_loader is None:
+                import timm
 
-            loader: Callable[..., Any] = timm.create_model
-        else:
-            loader = self._model_loader
+                return timm.create_model(
+                    self.model_name, pretrained=True, num_classes=0, dynamic_img_size=True
+                )
+            return self._model_loader(self.model_name, pretrained=True, num_classes=0)
 
-        try:
-            model = loader(self.model_name, pretrained=True, num_classes=0)
-        except Exception as exc:
-            if not _is_safetensor_corruption_error(exc):
-                raise
-            purged = _purge_hf_model_cache(self.model_name)
-            logger.warning(
-                "Corrupted safetensors cache for %s (%s); purged %s and retrying load once.",
-                self.model_name,
-                exc,
-                [str(p) for p in purged],
-            )
-            model = loader(self.model_name, pretrained=True, num_classes=0)
+        model = load_with_safetensor_recovery(self.model_name, _do_load)
 
         if hasattr(model, "parameters"):
             for p in model.parameters():
@@ -151,9 +78,9 @@ class DinoV2SpatialEncoder:
     def extract_patch_features(self, rgb: np.ndarray) -> np.ndarray:
         """Return ``(16, 16, 384)`` float16 semantic patch descriptors for ``224x224`` RGB."""
         if rgb.shape[:2] != (224, 224):
-            rgb_224 = np.asarray(Image.fromarray(rgb).resize((224, 224)), dtype=np.uint8)
+            rgb_224 = np.array(Image.fromarray(rgb).resize((224, 224)), dtype=np.uint8, copy=True)
         else:
-            rgb_224 = rgb
+            rgb_224 = np.array(rgb, dtype=np.uint8, copy=True)
 
         if self._backend is not None:
             feats = self._backend(rgb_224)

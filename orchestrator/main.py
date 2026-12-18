@@ -38,6 +38,7 @@ from motor_policy import Rocket1Policy, Steve1Policy, T4GpuScheduler, project_ta
 from orchestrator.attention_gate import AttentionDecision, AttentionGate
 from orchestrator.blackboard import Blackboard
 from orchestrator.bypass_lane import PriorityBypassLane
+from orchestrator.flight_recorder import FlightRecorder
 from orchestrator.motor_arbitrator import MotorArbitrator
 from orchestrator.progress_watcher import ProgressWatcher
 from orchestrator.runtime import OrchestratorRuntime
@@ -80,8 +81,22 @@ class MiniAgiApp:
     mock_world: Optional[SyntheticWorldSim] = None
     mock_audio: Optional[MockSvcAudioEngine] = None
     mock_executive: Optional[MockExecutive] = None
+    flight_recorder: Optional[FlightRecorder] = None
+    steve_cond_scale: float = 4.0
+    policy_hz: float = 20.0
+    default_goal_duration_s: Optional[float] = 20.0
     live_ticks_executed: int = field(default=0, init=False)
     _degraded_ml: set[str] = field(default_factory=set, init=False)
+    _last_policy_ns: int = field(default=-10_000_000_000, init=False)
+    _last_policy_goal_id: Optional[str] = field(default=None, init=False)
+    _cached_rocket_action: Optional[HidAction] = field(default=None, init=False)
+    _cached_steve_action: Optional[HidAction] = field(default=None, init=False)
+
+    def clear_policy_cache(self) -> None:
+        self._last_policy_ns = -10_000_000_000
+        self._last_policy_goal_id = None
+        self._cached_rocket_action = None
+        self._cached_steve_action = None
 
     def _degrade_ml_component(self, name: str, exc: Exception) -> None:
         if name not in self._degraded_ml:
@@ -138,37 +153,74 @@ class MiniAgiApp:
         progress_score = 0.0
 
         goal = snap.active_goal
+        min_policy_interval_ns = (
+            0 if self.policy_hz >= 20.0 else int(1_000_000_000 / max(1.0, self.policy_hz))
+        )
+        now_ns = telemetry.timestamp_ns
         if (
             self.mode == "full"
             and goal is not None
             and goal.status == GoalStatus.IN_PROGRESS
         ):
+            same_goal = goal.goal_id == self._last_policy_goal_id
+            reuse_cached = (
+                same_goal
+                and min_policy_interval_ns > 0
+                and (now_ns - self._last_policy_ns) < min_policy_interval_ns
+            )
             if (
                 goal.mode == GoalMode.SPATIAL_ROCKET
                 and goal.spatial_target is not None
                 and self.rocket1 is not None
                 and "rocket1" not in self._degraded_ml
             ):
-                try:
-                    rocket_action, _ = self.rocket1.predict_action(
-                        rgb, goal.spatial_target, telemetry.pose, telemetry.timestamp_ns
+                if reuse_cached and self._cached_rocket_action is not None:
+                    rocket_action = self._cached_rocket_action.model_copy(
+                        update={"timestamp_ns": now_ns}
                     )
-                except Exception as exc:
-                    self._degrade_ml_component("rocket1", exc)
+                else:
+                    try:
+                        rocket_action, _ = self.rocket1.predict_action(
+                            rgb, goal.spatial_target, telemetry.pose, now_ns
+                        )
+                        self._cached_rocket_action = rocket_action
+                        self._cached_steve_action = None
+                        self._last_policy_goal_id = goal.goal_id
+                        self._last_policy_ns = now_ns
+                    except Exception as exc:
+                        self._degrade_ml_component("rocket1", exc)
             elif (
                 goal.mode == GoalMode.SEMANTIC_STEVE
                 and self.steve1 is not None
                 and "steve1" not in self._degraded_ml
             ):
-                try:
-                    steve_action = self.steve1.predict_action(
-                        rgb, goal.text_prompt, telemetry.timestamp_ns
+                if reuse_cached and self._cached_steve_action is not None:
+                    steve_action = self._cached_steve_action.model_copy(
+                        update={"timestamp_ns": now_ns}
                     )
-                    progress_score = self.steve1.score_visual_progress(rgb, goal.text_prompt)
-                    if self.adapter is not None:
-                        self.adapter.record_progress(goal.goal_id, progress_score)
-                except Exception as exc:
-                    self._degrade_ml_component("steve1", exc)
+                else:
+                    try:
+                        steve_action = self.steve1.predict_action(
+                            rgb, goal.text_prompt, now_ns
+                        )
+                        self._cached_steve_action = steve_action
+                        self._cached_rocket_action = None
+                        self._last_policy_goal_id = goal.goal_id
+                        self._last_policy_ns = now_ns
+                    except Exception as exc:
+                        self._degrade_ml_component("steve1", exc)
+                # Visual progress scoring is strictly non-fatal and must never degrade STEVE-1.
+                if "steve1" not in self._degraded_ml:
+                    try:
+                        progress_score = float(
+                            self.steve1.score_visual_progress(rgb, goal.text_prompt)
+                        )
+                        if self.adapter is not None:
+                            self.adapter.record_progress(goal.goal_id, progress_score)
+                    except Exception:
+                        progress_score = 0.0
+        else:
+            self.clear_policy_cache()
 
         action, decision = self.runtime.step_tick(
             telemetry,
@@ -185,8 +237,20 @@ class MiniAgiApp:
                 vram_allocated_mb=alloc_mb, vram_reserved_mb=resv_mb
             )
 
+        post_goal = self.blackboard.snapshot().active_goal
+        if post_goal is None or post_goal.status != GoalStatus.IN_PROGRESS:
+            self.clear_policy_cache()
+
+        if self.flight_recorder is not None:
+            self.flight_recorder.record_tick(
+                telemetry.timestamp_ns,
+                action,
+                post_goal,
+                rgb=rgb,
+                progress_score=progress_score,
+            )
+
         if self.adapter is not None:
-            post_goal = self.blackboard.snapshot().active_goal
             if post_goal is not None and post_goal.status == GoalStatus.FAILED_STUCK:
                 self.adapter.handle_goal_outcome(
                     post_goal,
@@ -627,6 +691,8 @@ class MiniAgiApp:
                 self.drive_sync.sync_now(self.memory_store)
             except Exception:
                 pass
+        if self.flight_recorder is not None:
+            self.flight_recorder.close()
         if self.memory_store is not None:
             self.memory_store.close()
 
@@ -644,8 +710,23 @@ def build_app(
     steve_backend: Optional[Callable[..., dict[str, Any]]] = None,
     progress_backend: Optional[Callable[..., float]] = None,
     dino_backend: Optional[Callable[..., np.ndarray]] = None,
+    steve_cond_scale: float = 4.0,
+    policy_hz: float = 20.0,
+    default_goal_duration_s: Optional[float] = 20.0,
+    flight_recorder: Optional[FlightRecorder] = None,
+    flight_log_path: Optional[Path] = None,
+    flight_frames_dir: Optional[Path] = None,
 ) -> MiniAgiApp:
     """Construct and wire all Mini-AGI subsystems for ``mock``, ``beta``, or ``full`` mode."""
+    clamped_policy_hz = max(1.0, min(20.0, float(policy_hz)))
+    effective_default_dur = (
+        float(default_goal_duration_s)
+        if default_goal_duration_s is not None and default_goal_duration_s > 0.0
+        else None
+    )
+    recorder = flight_recorder
+    if recorder is None and (flight_log_path is not None or flight_frames_dir is not None):
+        recorder = FlightRecorder(log_path=flight_log_path, frame_dir=flight_frames_dir)
     clk: MonotonicClock = clock or (
         ManualClock(start_ns=10_000_000_000) if mode == "mock" else SystemMonotonicClock()
     )
@@ -679,6 +760,31 @@ def build_app(
     steve1: Optional[Steve1Policy] = None
     dino: Optional[DinoV2SpatialEncoder] = None
 
+    app_ref: list[MiniAgiApp] = []
+
+    if mode == "full":
+        gpu_scheduler = T4GpuScheduler(force_cpu=force_cpu_gpu_scheduler)
+        rocket1 = Rocket1Policy(scheduler=gpu_scheduler, backend=rocket_backend)
+        steve1 = Steve1Policy(
+            scheduler=gpu_scheduler,
+            backend=steve_backend,
+            progress_backend=progress_backend,
+            cond_scale=steve_cond_scale,
+        )
+        dino = DinoV2SpatialEncoder(clk, backend=dino_backend)
+
+    def _handle_stop_action(reason: str) -> tuple[bool, str]:
+        stopped, detail = watcher.cancel_active_goal(reason)
+        if rocket1 is not None:
+            rocket1.reset_memory()
+        if steve1 is not None:
+            steve1.reset_memory()
+        if app_ref:
+            app_ref[0].clear_policy_cache()
+        if recorder is not None:
+            recorder.record_goal_change(clk.now_ns(), bb.snapshot().active_goal)
+        return stopped, detail
+
     if mode == "mock":
         mock_world = SyntheticWorldSim(clk)
         mock_audio = MockSvcAudioEngine(clk)
@@ -693,12 +799,15 @@ def build_app(
         tool_router = ExecutiveToolRouter(
             clk,
             on_set_goal=lambda g: watcher.request_goal_change(g, is_emergency=False),
+            on_stop_action=_handle_stop_action,
             on_set_plan=watcher.set_plan,
             on_search_memory=lambda q, lim: [
                 ep.model_dump(mode="json") for ep in store.search_episodes_text(q, limit=lim)
             ],
             on_save_memory=store.save_episode,
             on_query_3d_map=lambda: bb.snapshot().spatial_facts,
+            on_tool_event=recorder.record_tool_call if recorder is not None else None,
+            default_goal_duration_s=effective_default_dur,
         )
         executive = GeminiLiveExecutive(
             clk,
@@ -712,16 +821,6 @@ def build_app(
             on_audio_flush=executive.flush_on_crisis,
             vad_min_consecutive_chunks=3,
         )
-
-    if mode == "full":
-        gpu_scheduler = T4GpuScheduler(force_cpu=force_cpu_gpu_scheduler)
-        rocket1 = Rocket1Policy(scheduler=gpu_scheduler, backend=rocket_backend)
-        steve1 = Steve1Policy(
-            scheduler=gpu_scheduler,
-            backend=steve_backend,
-            progress_backend=progress_backend,
-        )
-        dino = DinoV2SpatialEncoder(clk, backend=dino_backend)
 
     runtime = OrchestratorRuntime(
         clock=clk,
@@ -738,7 +837,7 @@ def build_app(
         max_hz=2.0,
     )
 
-    return MiniAgiApp(
+    app = MiniAgiApp(
         mode=mode,
         clock=clk,
         blackboard=bb,
@@ -763,7 +862,13 @@ def build_app(
         mock_world=mock_world,
         mock_audio=mock_audio,
         mock_executive=mock_exec,
+        flight_recorder=recorder,
+        steve_cond_scale=float(steve_cond_scale),
+        policy_hz=clamped_policy_hz,
+        default_goal_duration_s=effective_default_dur,
     )
+    app_ref.append(app)
+    return app
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -780,6 +885,31 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--drive-dir", type=Path, default=None)
     parser.add_argument("--shm-path", default=os.getenv("MC_AGI_SHM_PATH", "/dev/shm/mc_agi_frames"))
     parser.add_argument("--sock-path", default=os.getenv("MC_AGI_SOCK_PATH", "/tmp/mc_agi_ctrl.sock"))
+    parser.add_argument(
+        "--steve-cond-scale",
+        type=float,
+        default=float(os.getenv("MC_AGI_STEVE_COND_SCALE", "4.0")),
+        help="STEVE-1 MineCLIP CFG conditioning scale (tune jump/sprint bias cleanly).",
+    )
+    parser.add_argument(
+        "--policy-hz",
+        type=float,
+        default=float(os.getenv("MC_AGI_POLICY_HZ", "20.0")),
+        help="Target STEVE-1/ROCKET-1 inference rate (1.0..20.0 Hz); arbitration always runs at 20 Hz.",
+    )
+    parser.add_argument(
+        "--default-goal-duration",
+        type=float,
+        default=float(os.getenv("MC_AGI_DEFAULT_GOAL_DURATION_S", "20.0")),
+        help="Default auto-stop duration in seconds for unbounded motor goals (<=0 disables).",
+    )
+    parser.add_argument("--flight-log", type=Path, default=None, help="Optional JSONL path for FlightRecorder.")
+    parser.add_argument(
+        "--flight-frames-dir",
+        type=Path,
+        default=None,
+        help="Optional directory for sampled FlightRecorder PNG frames.",
+    )
     return parser.parse_args(argv)
 
 
@@ -791,6 +921,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         drive_dir=args.drive_dir,
         shm_path=args.shm_path,
         sock_path=args.sock_path,
+        steve_cond_scale=args.steve_cond_scale,
+        policy_hz=args.policy_hz,
+        default_goal_duration_s=args.default_goal_duration if args.default_goal_duration > 0 else None,
+        flight_log_path=args.flight_log,
+        flight_frames_dir=args.flight_frames_dir,
     )
     try:
         if args.mode == "mock":

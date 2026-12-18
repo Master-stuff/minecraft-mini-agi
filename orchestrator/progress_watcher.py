@@ -63,6 +63,46 @@ class ProgressWatcher:
         self._bb.set_active_goal(stamped_goal)
         return True, "accepted"
 
+    def cancel_active_goal(self, reason: str = "cancelled_by_executive") -> tuple[bool, str]:
+        """Immediately cancel the active goal (bypassing hysteresis) and stop any active plan."""
+        now_ns = self._clock.now_ns()
+        snap = self._bb.snapshot()
+        current = snap.active_goal
+        plan = snap.active_plan
+
+        cancelled_any = False
+        if current is not None and current.status == GoalStatus.IN_PROGRESS:
+            cancelled = current.model_copy(
+                update={
+                    "status": GoalStatus.CANCELLED,
+                    "status_reason": reason,
+                    "updated_ns": max(now_ns, current.updated_ns),
+                }
+            )
+            self._bb.set_active_goal(cancelled)
+            self._stuck_since_ns = None
+            cancelled_any = True
+
+        if plan is not None and plan.steps and plan.active_step_index < len(plan.steps):
+            updated_steps = list(plan.steps)
+            updated_steps[plan.active_step_index] = updated_steps[plan.active_step_index].model_copy(
+                update={"status": GoalStatus.CANCELLED}
+            )
+            self._bb.set_active_plan(
+                plan.model_copy(
+                    update={
+                        "steps": updated_steps,
+                        "active_step_index": len(updated_steps),
+                        "updated_ns": max(now_ns, plan.updated_ns),
+                    }
+                )
+            )
+            cancelled_any = True
+
+        if cancelled_any:
+            return True, f"cancelled ({reason})"
+        return False, "no active goal to cancel"
+
     def set_plan(self, plan: ExecutionPlan) -> None:
         """Install an ordered multi-step plan and activate step 0."""
         now_ns = self._clock.now_ns()
@@ -77,6 +117,7 @@ class ProgressWatcher:
                 status=GoalStatus.IN_PROGRESS,
                 created_ns=now_ns,
                 updated_ns=now_ns,
+                duration_s=step.duration_s,
                 source="plan_step",
             )
             self.request_goal_change(goal, is_emergency=True)
@@ -112,6 +153,7 @@ class ProgressWatcher:
                 status=GoalStatus.IN_PROGRESS,
                 created_ns=now_ns,
                 updated_ns=now_ns,
+                duration_s=next_step.duration_s,
                 source="plan_step",
             )
             self._bb.set_active_goal(next_goal)
@@ -147,6 +189,21 @@ class ProgressWatcher:
                 update={
                     "status": GoalStatus.COMPLETED,
                     "status_reason": "verified_ground_truth_completion",
+                    "progress_score": 1.0,
+                    "updated_ns": now_ns,
+                }
+            )
+            self._bb.set_active_goal(completed)
+            self._stuck_since_ns = None
+            self._advance_plan_if_active(now_ns)
+            return GoalStatus.COMPLETED
+
+        # Timed auto-decay: naturally stop bounded actions (e.g. "walk forward" for 2.5s).
+        if goal.duration_s is not None and (now_ns - goal.created_ns) >= int(goal.duration_s * 1_000_000_000):
+            completed = goal.model_copy(
+                update={
+                    "status": GoalStatus.COMPLETED,
+                    "status_reason": f"duration_elapsed ({goal.duration_s:.1f}s)",
                     "progress_score": 1.0,
                     "updated_ns": now_ns,
                 }
