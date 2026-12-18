@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "mc_agi_bridge",
+  "version": "${version}",
+  "name": "MC AGI Sensory-Motor Bridge",
+  "description": "Strictly human-like sensory-motor bridge: 320x240 PBO RGB+Depth, pure HID injection, and isolated SVC audio.",
+  "authors": ["Minecraft Mini-AGI"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.mcagi.bridge.McAgiBridgeMod"
+    ],
+    "voicechat": [
+      "com.mcagi.bridge.voice.SvcAudioBridge"
+    ]
+  },
+  "mixins": [
+    "mc_agi_bridge.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  },
+  "suggests": {
+    "voicechat": "*"
+  }
+}

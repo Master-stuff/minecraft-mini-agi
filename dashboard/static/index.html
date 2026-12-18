@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Minecraft Mini-AGI — Brain Telemetry</title>
+  <style>
+    body { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; background: #0d1117; color: #e6edf3; margin: 0; padding: 16px; }
+    h1 { font-size: 1.2rem; margin: 0 0 12px 0; color: #58a6ff; }
+    .grid { display: grid; grid-template-columns: 360px 1fr; gap: 16px; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px; }
+    canvas { background: #010409; border: 1px solid #30363d; image-rendering: pixelated; width: 320px; height: 320px; }
+    pre { white-space: pre-wrap; word-break: break-word; font-size: 12px; max-height: 540px; overflow: auto; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 12px; background: #238636; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>Minecraft Mini-AGI — Live Brain Telemetry <span id="status" class="badge">Connecting...</span></h1>
+  <div class="grid">
+    <div class="card">
+      <h3>32x32 Voxel Slice (Y-Plane)</h3>
+      <canvas id="voxelCanvas" width="32" height="32"></canvas>
+      <p id="metricsSummary" style="font-size: 12px; color: #8b949e;"></p>
+    </div>
+    <div class="card">
+      <h3>Blackboard Snapshot (<= 2 Hz)</h3>
+      <pre id="bbJson">Waiting for telemetry...</pre>
+    </div>
+  </div>
+  <script>
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const ws = new WebSocket(`${proto}://${location.host}/ws/telemetry`);
+    const canvas = document.getElementById("voxelCanvas");
+    const ctx = canvas.getContext("2d");
+
+    ws.onopen = () => { document.getElementById("status").textContent = "Connected (<=2 Hz)"; };
+    ws.onclose = () => { document.getElementById("status").textContent = "Disconnected"; };
+    ws.onmessage = (ev) => {
+      const data = JSON.parse(ev.data);
+      const bb = data.blackboard;
+      document.getElementById("bbJson").textContent = JSON.stringify(bb, null, 2);
+      const m = bb.metrics || {};
+      document.getElementById("metricsSummary").textContent =
+        `Tier: ${m.active_tier} | Motor: ${(m.motor_tick_ms || 0).toFixed(2)} ms | Geo: ${(m.geometry_bridge_ms || 0).toFixed(2)} ms | Barge-in: ${(m.barge_in_flush_ms || 0).toFixed(2)} ms | VRAM: ${(m.vram_allocated_mb || 0).toFixed(0)} / 11264 MB (res ${(m.vram_reserved_mb || 0).toFixed(0)} MB)`;
+
+      if (Array.isArray(data.voxel_slice)) {
+        for (let z = 0; z < data.voxel_slice.length; z++) {
+          const row = data.voxel_slice[z];
+          for (let x = 0; x < row.length; x++) {
+            const v = row[x];
+            ctx.fillStyle = v === 2 ? "#f85149" : (v === 1 ? "#21262d" : "#010409");
+            ctx.fillRect(x, z, 1, 1);
+          }
+        }
+      }
+    };
+  </script>
+</body>
+</html>

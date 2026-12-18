@@ -1,0 +1,15 @@
+{
+  "required": true,
+  "package": "com.mcagi.bridge.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "GameRendererMixin",
+    "MouseHandlerMixin",
+    "MouseHandlerInvoker",
+    "KeyboardHandlerMixin",
+    "KeyboardHandlerInvoker"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
