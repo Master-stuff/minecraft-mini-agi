@@ -4,6 +4,8 @@ SafetensorError recovery on policy loaders, and FlightRecorder."""
 from __future__ import annotations
 
 import json
+import struct
+import time
 import warnings
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,7 @@ import numpy as np
 import pytest
 import torch
 
+from body_client import degrees_to_mc_mouse_delta, mc_mouse_delta_to_degrees
 from contracts import (
     ActionTier,
     CameraPose,
@@ -21,13 +24,17 @@ from contracts import (
     InteractionKind,
     ManualClock,
     VoxelTarget,
+    is_valid_safetensors_file,
+    load_with_safetensor_recovery,
+    purge_corrupted_safetensors,
 )
 from executive.tools import EXECUTIVE_TOOL_DECLARATIONS, ExecutiveToolRouter
 from mock_env import SyntheticWorldSim
-from motor_policy import Rocket1Policy, Steve1Policy, T4GpuScheduler
+from motor_policy import Rocket1Policy, Steve1Policy, T4GpuScheduler, preprocess_steve1_frame
 from motor_policy.rocket1_policy import (
     _get_buttons_combinations,
     _undiscretize_camera_idx,
+    _undiscretize_mu_law_bin,
     decode_minestudio_action,
 )
 from orchestrator import Blackboard, FlightRecorder, ProgressWatcher
@@ -500,3 +507,238 @@ def test_rocket1_readonly_rgb_and_state_in() -> None:
     a2, _ = policy.predict_action(rgb, target, pose, timestamp_ns=2_000)
     assert calls == [None, "r-1"]
     assert a1.forward is True and a2.forward is True
+
+
+def test_camera_degree_conversion_mu10_signs_and_options_parity() -> None:
+    """Verify VPT mu=10 undiscretization, sign convention, 1:1 MC mouse delta round-trip, and options.txt."""
+    # Exact MineStudio/VPT camera_mu=10, camera_maxval=10, camera_binsize=2 curve.
+    assert _undiscretize_mu_law_bin(5) == 0.0
+    assert _undiscretize_mu_law_bin(10) == pytest.approx(10.0, abs=1e-6)
+    assert _undiscretize_mu_law_bin(0) == pytest.approx(-10.0, abs=1e-6)
+    assert _undiscretize_mu_law_bin(6) == pytest.approx((11.0 ** 0.2 - 1.0), abs=1e-6)
+
+    # MineStudio camera=[pitch_deg, yaw_deg] -> HidAction(dy=pitch_deg, dx=yaw_deg).
+    act = decode_minestudio_action(
+        {"camera": [3.5, -7.25], "forward": 1},
+        timestamp_ns=1_000,
+        tier=ActionTier.TIER_2_SEMANTIC_STEVE,
+        reason="cam-sign",
+    )
+    assert act.dy == pytest.approx(3.5)   # +pitch = look down
+    assert act.dx == pytest.approx(-7.25) # -yaw = turn left
+
+    # Exact 1 deg == 1 deg in-game across sensitivities and invert_y.
+    acc_dx, acc_dy = degrees_to_mc_mouse_delta(1.0, 2.0, mouse_sensitivity=0.5, invert_y=False)
+    assert acc_dx == pytest.approx(1.0 / 0.15, rel=1e-6)
+    assert acc_dy == pytest.approx(2.0 / 0.15, rel=1e-6)
+
+    for sens in (0.25, 0.5, 0.8):
+        for inv_y in (False, True):
+            dx_in, dy_in = 4.25, -3.75
+            adx, ady = degrees_to_mc_mouse_delta(dx_in, dy_in, mouse_sensitivity=sens, invert_y=inv_y)
+            dx_out, dy_out = mc_mouse_delta_to_degrees(adx, ady, mouse_sensitivity=sens, invert_y=inv_y)
+            assert dx_out == pytest.approx(dx_in, rel=1e-6)
+            assert dy_out == pytest.approx(dy_in, rel=1e-6)
+
+    opts_path = Path(__file__).resolve().parent.parent / "body_client" / "resource_pack" / "options_headless_1_21_11.txt"
+    opts_text = opts_path.read_text(encoding="utf-8")
+    assert "fov:0.0" in opts_text
+    assert "mouseSensitivity:0.5" in opts_text
+    assert "invertYMouse:false" in opts_text
+
+
+def test_steve1_16_9_center_crop_and_resize_parity() -> None:
+    """640x480 must be center-cropped to 640x360 (removing 60px top/bottom) before 128x128 resize."""
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    frame[:60, :, :] = (255, 0, 0)    # Top crop margin (red)
+    frame[60:420, :, :] = (0, 255, 0) # Active 16:9 band (green)
+    frame[420:, :, :] = (0, 0, 255)   # Bottom crop margin (blue)
+    frame.setflags(write=False)
+
+    out = preprocess_steve1_frame(frame, crop_16_9=True)
+    assert out.shape == (128, 128, 3)
+    assert out.dtype == np.uint8
+    assert out.flags.writeable is True
+    # Must be purely green (no red/blue bleed from top/bottom 60px bars).
+    assert int(out[:, :, 0].max()) == 0
+    assert int(out[:, :, 1].min()) == 255
+    assert int(out[:, :, 2].max()) == 0
+
+    # 128x128 passthrough stays writable and intact.
+    small = np.full((128, 128, 3), 42, dtype=np.uint8)
+    small.setflags(write=False)
+    small_out = preprocess_steve1_frame(small, crop_16_9=True)
+    assert small_out.flags.writeable is True and int(small_out[0, 0, 0]) == 42
+
+
+def _write_valid_safetensors(path: Path) -> None:
+    payload = b"\x00" * 16
+    header = json.dumps({"w": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(struct.pack("<Q", len(header)) + header + payload)
+
+
+def test_transitive_safetensor_recovery_and_corrupt_scan(tmp_path: Path, monkeypatch: Any) -> None:
+    """extra_repo_ids + corrupt .safetensors scan purge nested broken cache while sparing valid files."""
+    hf_home = tmp_path / "hf_cache"
+    hub_dir = hf_home / "hub"
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+
+    nested_dir = hub_dir / "models--timm--vit_base_patch16_224.dino"
+    _write_valid_safetensors(nested_dir / "snapshots" / "v1" / "model.safetensors")
+
+    corrupt_dir = hub_dir / "models--unknown--broken_submodel"
+    corrupt_file = corrupt_dir / "snapshots" / "v1" / "model.safetensors"
+    corrupt_file.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_file.write_bytes(b"\xff\xff\xff\xff\xff\xff\xff\xffbad-header")
+
+    good_dir = hub_dir / "models--timm--valid_model"
+    good_file = good_dir / "snapshots" / "v1" / "model.safetensors"
+    _write_valid_safetensors(good_file)
+
+    assert is_valid_safetensors_file(good_file) is True
+    assert is_valid_safetensors_file(corrupt_file) is False
+
+    class SafetensorError(Exception):
+        pass
+
+    attempts = 0
+
+    def _loader() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise SafetensorError("Error while deserializing header: HeaderTooLarge")
+        return "ok"
+
+    res = load_with_safetensor_recovery(
+        "CraftJarvis/MineStudio_ROCKET-1.12w_EMA",
+        _loader,
+        extra_repo_ids=("timm/vit_base_patch16_224.dino",),
+    )
+    assert res == "ok"
+    assert attempts == 2
+    assert not nested_dir.exists()   # Purged via extra_repo_ids even though error had no repo name
+    assert not corrupt_dir.exists()  # Purged via corrupt .safetensors header scan
+    assert good_dir.exists() and good_file.exists()  # Valid cache untouched
+
+    # Direct purge_corrupted_safetensors() check on an empty/clean cache returns [].
+    assert purge_corrupted_safetensors([hub_dir]) == []
+
+
+def test_steve1_warmup_async_prompt_and_non_blocking_progress_scorer(tmp_path: Path) -> None:
+    """STEVE-1 pre-warms on load, prepares novel prompts asynchronously, and scores at <=1 Hz off-loop."""
+    combos = _get_buttons_combinations()
+    btn_fwd = combos.index(("none", "forward", "none", "none", "none", "none", "none", "none", "none"))
+
+    class _FakePiHead:
+        def sample(self, pi_logits: dict[str, torch.Tensor], deterministic: bool = False) -> dict[str, torch.Tensor]:
+            return {
+                "buttons": torch.tensor([[btn_fwd]], dtype=torch.long),
+                "camera": torch.tensor([[60]], dtype=torch.long),
+            }
+
+    class _WarmupModel:
+        def __init__(self) -> None:
+            self.pi_head = _FakePiHead()
+            self.prepared: list[str] = []
+            self.forward_calls = 0
+
+        def eval(self) -> None:
+            return None
+
+        def prepare_condition(self, cond_dict: dict[str, Any]) -> dict[str, Any]:
+            text = cond_dict["text"]
+            if text == "novel slow prompt":
+                time.sleep(0.08)
+            self.prepared.append(text)
+            return {"text": text}
+
+        def initial_state(self, condition: dict[str, Any], batch_size: int = 1) -> str:
+            return f"s0:{condition['text']}"
+
+        def forward(self, condition: dict[str, Any], input: dict[str, torch.Tensor], state_in: Any):
+            self.forward_calls += 1
+            return {
+                "pi_logits": {
+                    "buttons": torch.zeros((1, 1, 8641), dtype=torch.float32),
+                    "camera": torch.zeros((1, 1, 121), dtype=torch.float32),
+                }
+            }, f"mem-{self.forward_calls}"
+
+    wm = _WarmupModel()
+    steve = Steve1Policy(
+        scheduler=T4GpuScheduler(force_cpu=True),
+        model_loader=lambda _ckpt: wm,
+        warmup_on_load=True,
+        prewarm_prompts=("look around", "walk forward"),
+        async_prompt_prep=True,
+    )
+    try:
+        steve.load()
+        assert wm.forward_calls == 1
+        assert steve._state_in is None  # Reset cleanly after warmup dummy step
+        assert "look around" in wm.prepared and "walk forward" in wm.prepared
+
+        # Novel slow prompt returns immediate neutral action without blocking the 20 Hz tick.
+        frame = np.zeros((128, 128, 3), dtype=np.uint8)
+        t0 = time.perf_counter()
+        warm_act = steve.predict_action(frame, "novel slow prompt", timestamp_ns=1_000)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 40.0
+        assert warm_act.forward is False and warm_act.dx == 0.0 and warm_act.dy == 0.0
+
+        # Once background thread finishes, the next tick uses the prepared condition.
+        time.sleep(0.15)
+        ready_act = steve.predict_action(frame, "novel slow prompt", timestamp_ns=2_000)
+        assert ready_act.forward is True
+    finally:
+        steve.close()
+
+    # Inside MiniAgiApp, a 120ms progress_backend MUST NOT block step_once and runs <= 1 Hz.
+    score_calls = 0
+
+    def _slow_progress(_rgb: np.ndarray, _prompt: str) -> float:
+        nonlocal score_calls
+        score_calls += 1
+        time.sleep(0.12)
+        return 0.65
+
+    clock = ManualClock(start_ns=50_000_000_000)
+    app = build_app(
+        mode="full",
+        clock=clock,
+        db_path=tmp_path / "async_score.db",
+        force_cpu_gpu_scheduler=True,
+        steve_backend=lambda _rgb, _p: {"camera": (0.0, 0.0), "forward": 1},
+        progress_backend=_slow_progress,
+        progress_score_hz=1.0,
+    )
+    try:
+        assert app.executive is not None
+        app.executive.tool_router.handle_call(
+            "g-1", "set_motor_goal", {"text_prompt": "walk forward", "mode": "semantic_steve"}
+        )
+        world = SyntheticWorldSim(clock)
+        # Run 5 ticks across 200ms (each must return way under 120ms, only 1 score job submitted).
+        for _ in range(5):
+            telemetry = world.apply_action(HidAction(timestamp_ns=clock.now_ns()))
+            rgb, depth = world.render_synthetic_frame()
+            t0 = time.perf_counter()
+            app.step_once(rgb, depth, telemetry)
+            assert (time.perf_counter() - t0) < 0.05
+            clock.advance_ms(50)
+
+        time.sleep(0.2)
+        assert score_calls == 1
+
+        # Next tick harvests the completed async score (0.65).
+        telemetry = world.apply_action(HidAction(timestamp_ns=clock.now_ns()))
+        rgb, depth = world.render_synthetic_frame()
+        app.step_once(rgb, depth, telemetry)
+        snap = app.blackboard.snapshot()
+        assert snap.active_goal is not None
+        assert snap.active_goal.progress_score == pytest.approx(0.65, abs=1e-5)
+    finally:
+        app.close()

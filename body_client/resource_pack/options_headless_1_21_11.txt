@@ -15,6 +15,7 @@ entityShadows:false
 renderClouds:"false"
 enableVsync:false
 mouseSensitivity:0.5
+invertYMouse:false
 rawMouseInput:true
 pauseOnLostFocus:false
 onboardAccessibility:false

@@ -6,7 +6,9 @@ from contracts.clock import ManualClock, MonotonicClock, SystemMonotonicClock
 from contracts.goals import ExecutionPlan, GoalMode, GoalStatus, MotorGoal, PlanStep
 from contracts.hf_cache import (
     is_safetensor_corruption_error,
+    is_valid_safetensors_file,
     load_with_safetensor_recovery,
+    purge_corrupted_safetensors,
     purge_hf_model_cache,
 )
 from contracts.interrupts import InterruptKind, InterruptSeverity, UrgentInterrupt
@@ -72,9 +74,11 @@ __all__ = [
     "VoicePcmChunk",
     "VoxelTarget",
     "is_safetensor_corruption_error",
+    "is_valid_safetensors_file",
     "load_with_safetensor_recovery",
     "pack_ipc_message",
     "pack_slot_header",
+    "purge_corrupted_safetensors",
     "purge_hf_model_cache",
     "unpack_ipc_header",
     "unpack_slot_header",

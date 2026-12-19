@@ -43,6 +43,42 @@ class DecodedFrame:
     raw_gl_depth: np.ndarray
 
 
+def degrees_to_mc_mouse_delta(
+    dx_deg: float,
+    dy_deg: float,
+    *,
+    mouse_sensitivity: float = 0.5,
+    invert_y: bool = False,
+) -> tuple[float, float]:
+    """Convert yaw/pitch degrees to MC ``MouseHandler`` accumulated deltas (1 deg == 1 deg in-game).
+
+    Matches ``MouseHandlerMixin`` and Minecraft's ``Entity.turn(accum * sensScale, ...)`` where
+    ``sens = mouse_sensitivity * 0.6 + 0.2``, ``sensScale = sens**3 * 8.0`` (``1.0`` at ``0.5``),
+    and ``Entity.turn`` multiplies by ``0.15`` degrees per unit.
+    Sign convention: ``dx_deg > 0`` turns right (+yaw), ``dy_deg > 0`` looks down (+pitch).
+    """
+    sens = float(mouse_sensitivity) * 0.6 + 0.2
+    sens_scale = max(1e-6, sens * sens * sens * 8.0)
+    deg_to_accum = 1.0 / (0.15 * sens_scale)
+    y_sign = -1.0 if invert_y else 1.0
+    return float(dx_deg) * deg_to_accum, float(dy_deg) * deg_to_accum * y_sign
+
+
+def mc_mouse_delta_to_degrees(
+    accum_dx: float,
+    accum_dy: float,
+    *,
+    mouse_sensitivity: float = 0.5,
+    invert_y: bool = False,
+) -> tuple[float, float]:
+    """Inverse of :func:`degrees_to_mc_mouse_delta` (models MC ``turnPlayer`` + ``Entity.turn``)."""
+    sens = float(mouse_sensitivity) * 0.6 + 0.2
+    sens_scale = max(1e-6, sens * sens * sens * 8.0)
+    accum_to_deg = 0.15 * sens_scale
+    y_sign = -1.0 if invert_y else 1.0
+    return float(accum_dx) * accum_to_deg, float(accum_dy) * accum_to_deg * y_sign
+
+
 def header_to_telemetry(header: SlotHeader) -> BodyTelemetry:
     """Convert a binary ``SlotHeader`` into a typed ``BodyTelemetry`` contract."""
     return BodyTelemetry(

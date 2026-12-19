@@ -6,9 +6,11 @@ from body_client.ipc_client import (
     ShmBodyIpcClient,
     decode_slot_bytes,
     decode_svc_rx_payload,
+    degrees_to_mc_mouse_delta,
     encode_flush_cmd,
     encode_hid_action,
     header_to_telemetry,
+    mc_mouse_delta_to_degrees,
 )
 
 __all__ = [
@@ -17,7 +19,9 @@ __all__ = [
     "ShmBodyIpcClient",
     "decode_slot_bytes",
     "decode_svc_rx_payload",
+    "degrees_to_mc_mouse_delta",
     "encode_flush_cmd",
     "encode_hid_action",
     "header_to_telemetry",
+    "mc_mouse_delta_to_degrees",
 ]

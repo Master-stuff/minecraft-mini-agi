@@ -24,7 +24,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from contracts import CameraPose, InteractionKind, SystemMonotonicClock, VoxelTarget
-from motor_policy import Rocket1Policy, Steve1Policy, T4GpuScheduler, project_target_to_mask
+from motor_policy import (
+    Rocket1Policy,
+    Steve1Policy,
+    T4GpuScheduler,
+    preprocess_steve1_frame,
+    project_target_to_mask,
+)
 from spatial_cortex import DinoV2SpatialEncoder
 
 
@@ -86,8 +92,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # Save exact preprocessed input frames & ROCKET-1 mask for visual inspection.
+    # ROCKET-1 & DINOv2 use full-frame 224x224; STEVE-1 uses 16:9 center-cropped 128x128.
     rgb_224 = np.array(Image.fromarray(readonly_rgb).resize((224, 224)), dtype=np.uint8, copy=True)
-    rgb_128 = np.array(Image.fromarray(readonly_rgb).resize((128, 128)), dtype=np.uint8, copy=True)
+    rgb_128 = preprocess_steve1_frame(readonly_rgb, crop_16_9=True)
     mask_224, mask_prompt = project_target_to_mask(target, pose, clock.now_ns(), width=224, height=224)
 
     Image.fromarray(rgb_224).save(args.output_dir / "dino_rocket_input_224x224.png")

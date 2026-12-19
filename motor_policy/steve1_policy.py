@@ -1,7 +1,9 @@
-"""20 Hz STEVE-1 open-ended MineCLIP-conditioned policy & progress scorer (T4 FP16)."""
+"""20 Hz STEVE-1 open-ended MineCLIP-conditioned policy & async progress scorer (T4 FP16)."""
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Callable, Optional
 
 import numpy as np
@@ -14,6 +16,34 @@ from motor_policy.rocket1_policy import decode_minestudio_action
 
 SteveBackendFn = Callable[[np.ndarray, str], dict[str, Any]]
 ProgressScoreFn = Callable[[np.ndarray, str], float]
+
+DEFAULT_PREWARM_PROMPTS: tuple[str, ...] = (
+    "look around",
+    "walk forward",
+    "chop down an oak tree",
+    "mine stone",
+    "follow the player",
+    "gather wood",
+    "dig dirt",
+    "build shelter",
+)
+
+
+def preprocess_steve1_frame(rgb: np.ndarray, *, crop_16_9: bool = True) -> np.ndarray:
+    """Center-crop taller frames (e.g. 640x480 -> 640x360) to 16:9 and resize to writable 128x128 uint8."""
+    h, w = rgb.shape[:2]
+    if (h, w) == (128, 128):
+        return np.array(rgb, dtype=np.uint8, copy=True)
+
+    frame = rgb
+    if crop_16_9:
+        target_h = int(round(w * 9.0 / 16.0))
+        if 0 < target_h < h:
+            y0 = (h - target_h) // 2
+            frame = rgb[y0 : y0 + target_h, :, :]
+
+    resized = Image.fromarray(frame).resize((128, 128), resample=Image.Resampling.BILINEAR)
+    return np.array(resized, dtype=np.uint8, copy=True)
 
 
 class Steve1Policy:
@@ -28,6 +58,9 @@ class Steve1Policy:
         cond_scale: float = 4.0,
         model: Any = None,
         model_loader: Optional[Callable[[str], Any]] = None,
+        warmup_on_load: bool = True,
+        prewarm_prompts: tuple[str, ...] = DEFAULT_PREWARM_PROMPTS,
+        async_prompt_prep: Optional[bool] = None,
     ) -> None:
         self.checkpoint = checkpoint
         self.scheduler = scheduler or T4GpuScheduler()
@@ -40,7 +73,24 @@ class Steve1Policy:
         self._state_in: Any = None
         self._last_prompt: Optional[str] = None
         self._use_fp16: bool = True
+        self._warmup_on_load = bool(warmup_on_load)
+        self._prewarm_prompts = tuple(prewarm_prompts)
+        self._async_prompt_prep = (
+            bool(self.scheduler.cuda_active) if async_prompt_prep is None else bool(async_prompt_prep)
+        )
+
+        self._cache_lock = threading.Lock()
         self._prompt_cache: dict[Any, Any] = {}
+        self._pending_conds: dict[Any, Future[Any]] = {}
+        self._cond_executor: Optional[ThreadPoolExecutor] = None
+
+        self._score_lock = threading.Lock()
+        self._score_executor: Optional[ThreadPoolExecutor] = None
+        self._score_future: Optional[Future[float]] = None
+        self._score_future_prompt: Optional[str] = None
+        self._last_score_prompt: Optional[str] = None
+        self._last_score_value: float = 0.0
+        self._last_score_submit_ns: int = -10_000_000_000
 
     @property
     def _memory(self) -> Any:
@@ -49,6 +99,114 @@ class Steve1Policy:
     @_memory.setter
     def _memory(self, value: Any) -> None:
         self._state_in = value
+
+    def _has_minestudio_forward(self) -> bool:
+        return (
+            self._model is not None
+            and hasattr(self._model, "prepare_condition")
+            and hasattr(self._model, "initial_state")
+            and hasattr(self._model, "pi_head")
+        )
+
+    def _get_cond_executor(self) -> ThreadPoolExecutor:
+        with self._cache_lock:
+            if self._cond_executor is None:
+                self._cond_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="steve1-cond"
+                )
+            return self._cond_executor
+
+    def _get_score_executor(self) -> ThreadPoolExecutor:
+        with self._score_lock:
+            if self._score_executor is None:
+                self._score_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="steve1-score"
+                )
+            return self._score_executor
+
+    def _prepare_condition_sync(self, prompt: str) -> Any:
+        import torch
+
+        cache_key = ("cond", prompt, self.cond_scale)
+        with self._cache_lock:
+            cached = self._prompt_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        with torch.inference_mode():
+            cond = self._model.prepare_condition(
+                {"text": prompt, "cond_scale": self.cond_scale}
+            )
+        with self._cache_lock:
+            self._prompt_cache[cache_key] = cond
+        return cond
+
+    def prewarm_prompt(self, prompt: str) -> None:
+        """Schedule non-blocking background preparation of a MineCLIP/VPT-prior prompt condition."""
+        if not prompt or not self._has_minestudio_forward():
+            return
+        cache_key = ("cond", prompt, self.cond_scale)
+        with self._cache_lock:
+            if cache_key in self._prompt_cache:
+                return
+            existing = self._pending_conds.get(cache_key)
+            if existing is not None and not existing.done():
+                return
+        executor = self._get_cond_executor()
+        fut = executor.submit(self._prepare_condition_sync, prompt)
+        with self._cache_lock:
+            self._pending_conds[cache_key] = fut
+
+    def warmup(self) -> None:
+        """Pre-warm MineCLIP, VPT prior, CUDA kernels, and common short prompts."""
+        if not self._has_minestudio_forward():
+            return
+        import torch
+
+        warmup_prompt = self._prewarm_prompts[0] if self._prewarm_prompts else "look around"
+        cond = self._prepare_condition_sync(warmup_prompt)
+        dummy_rgb = np.zeros((128, 128, 3), dtype=np.uint8)
+        state = self._model.initial_state(condition=cond, batch_size=1)
+        img = torch.from_numpy(dummy_rgb).unsqueeze(0).unsqueeze(0)
+        if self.scheduler.cuda_active:
+            img = img.to(device="cuda", dtype=torch.uint8)
+
+        use_fp16 = self.scheduler.cuda_active and self._use_fp16
+        with torch.inference_mode(), torch.amp.autocast(
+            "cuda", dtype=torch.float16, enabled=use_fp16
+        ):
+            latents, _next_mem = self._model.forward(
+                condition=cond,
+                input={"image": img},
+                state_in=state,
+            )
+        pi_logits = {
+            k: v.float() if torch.is_tensor(v) else v
+            for k, v in latents["pi_logits"].items()
+        }
+        has_nan = any(
+            torch.is_tensor(v) and not torch.isfinite(v).all() for v in pi_logits.values()
+        )
+        if has_nan and use_fp16:
+            self._use_fp16 = False
+            with torch.inference_mode():
+                self._model.forward(
+                    condition=cond,
+                    input={"image": img},
+                    state_in=state,
+                )
+
+        # Reset hidden state so the first live command starts cleanly.
+        self.reset_memory()
+
+        # Pre-cache remaining common prompts so command switches never stall the 20 Hz loop.
+        for prompt in self._prewarm_prompts:
+            if prompt == warmup_prompt:
+                continue
+            try:
+                self._prepare_condition_sync(prompt)
+            except Exception:
+                break
 
     def load(self) -> None:
         """Lazily load STEVE-1 policy on CUDA (uses FP16 autocast with FP32 NaN fallback)."""
@@ -71,17 +229,33 @@ class Steve1Policy:
         self._mineclip = getattr(model, "mineclip", None)
         self._state_in = None
         self._last_prompt = None
+        if self._warmup_on_load:
+            self.warmup()
 
     def reset_memory(self) -> None:
         self._state_in = None
         self._last_prompt = None
 
+    def close(self) -> None:
+        """Shutdown background prompt-prep and progress-scoring threads without blocking."""
+        with self._cache_lock:
+            cond_exec = self._cond_executor
+            self._cond_executor = None
+            self._pending_conds.clear()
+        if cond_exec is not None:
+            cond_exec.shutdown(wait=False, cancel_futures=True)
+
+        with self._score_lock:
+            score_exec = self._score_executor
+            self._score_executor = None
+            self._score_future = None
+            self._score_future_prompt = None
+        if score_exec is not None:
+            score_exec.shutdown(wait=False, cancel_futures=True)
+
     def predict_action(self, rgb: np.ndarray, prompt: str, timestamp_ns: int) -> HidAction:
-        """Infer 20 Hz organic HID action from 128x128 POV frame and text goal prompt."""
-        if rgb.shape[:2] != (128, 128):
-            rgb_128 = np.array(Image.fromarray(rgb).resize((128, 128)), dtype=np.uint8, copy=True)
-        else:
-            rgb_128 = np.array(rgb, dtype=np.uint8, copy=True)
+        """Infer 20 Hz organic HID action from 16:9 center-cropped 128x128 POV frame and text goal prompt."""
+        rgb_128 = preprocess_steve1_frame(rgb, crop_16_9=True)
 
         if self._backend is not None:
             raw = self.scheduler.run_motor(self._backend, rgb_128, prompt)
@@ -96,25 +270,40 @@ class Steve1Policy:
             reason=f"steve1:{prompt[:32]}",
         )
 
+    def _resolve_condition_for_tick(self, prompt: str) -> Any:
+        """Return cached condition or trigger non-blocking background prep (returns None while warming)."""
+        cache_key = ("cond", prompt, self.cond_scale)
+        with self._cache_lock:
+            cached = self._prompt_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            fut = self._pending_conds.get(cache_key)
+            if fut is not None and fut.done():
+                self._pending_conds.pop(cache_key, None)
+                try:
+                    cond = fut.result()
+                    self._prompt_cache[cache_key] = cond
+                    return cond
+                except Exception:
+                    return None
+
+        if self._async_prompt_prep:
+            self.prewarm_prompt(prompt)
+            return None
+
+        return self._prepare_condition_sync(prompt)
+
     def _infer_model(self, rgb_128: np.ndarray, prompt: str) -> dict[str, Any]:
         rgb_copy = np.array(rgb_128, dtype=np.uint8, copy=True)
 
         # Real MineStudio SteveOnePolicy exposes prepare_condition/initial_state/forward/pi_head.
-        if (
-            hasattr(self._model, "prepare_condition")
-            and hasattr(self._model, "initial_state")
-            and hasattr(self._model, "pi_head")
-        ):
+        if self._has_minestudio_forward():
             import torch
 
-            cache_key = ("cond", prompt, self.cond_scale)
-            cond = self._prompt_cache.get(cache_key)
+            cond = self._resolve_condition_for_tick(prompt)
             if cond is None:
-                with torch.inference_mode():
-                    cond = self._model.prepare_condition(
-                        {"text": prompt, "cond_scale": self.cond_scale}
-                    )
-                self._prompt_cache[cache_key] = cond
+                # Non-blocking warm-up tick: neutral camera bin 60 (0 deg) and no buttons.
+                return {"buttons": 0, "camera": 60}
 
             if self._state_in is None or self._last_prompt != prompt:
                 self._state_in = self._model.initial_state(condition=cond, batch_size=1)
@@ -175,6 +364,52 @@ class Steve1Policy:
             action = result
         return action
 
+    def request_visual_progress_async(
+        self,
+        rgb: np.ndarray,
+        prompt: str,
+        *,
+        now_ns: int,
+        min_interval_s: float = 1.0,
+    ) -> float:
+        """Non-blocking <= 1 Hz visual progress scorer returning the latest cached score."""
+        if self._progress_backend is None and self._mineclip is None:
+            return 0.0
+
+        min_interval_ns = int(max(1.0, float(min_interval_s)) * 1_000_000_000)
+
+        with self._score_lock:
+            if prompt != self._last_score_prompt:
+                self._last_score_prompt = prompt
+                self._last_score_value = 0.0
+
+            fut = self._score_future
+            if fut is not None and fut.done():
+                fut_prompt = self._score_future_prompt
+                self._score_future = None
+                self._score_future_prompt = None
+                try:
+                    val = float(np.clip(fut.result(), 0.0, 1.0))
+                except Exception:
+                    val = 0.0
+                if fut_prompt == self._last_score_prompt:
+                    self._last_score_value = val
+
+            in_flight = self._score_future is not None
+            due = (now_ns - self._last_score_submit_ns) >= min_interval_ns
+            cached_val = self._last_score_value
+
+        if not in_flight and due:
+            rgb_copy = np.array(rgb, dtype=np.uint8, copy=True)
+            executor = self._get_score_executor()
+            new_fut = executor.submit(self.score_visual_progress, rgb_copy, prompt)
+            with self._score_lock:
+                self._score_future = new_fut
+                self._score_future_prompt = prompt
+                self._last_score_submit_ns = now_ns
+
+        return cached_val
+
     def score_visual_progress(self, rgb: np.ndarray, prompt: str) -> float:
         """Score visual-goal alignment in [0.0, 1.0] without ever breaking STEVE-1."""
         if self._progress_backend is not None:
@@ -202,10 +437,13 @@ class Steve1Policy:
                     "cuda", dtype=torch.float16, enabled=self.scheduler.cuda_active
                 ):
                     mc = self._mineclip
-                    txt_feat = self._prompt_cache.get(f"clip:{prompt}")
+                    cache_key = f"clip:{prompt}"
+                    with self._cache_lock:
+                        txt_feat = self._prompt_cache.get(cache_key)
                     if txt_feat is None:
                         txt_feat = mc.encode_text([prompt])
-                        self._prompt_cache[f"clip:{prompt}"] = txt_feat
+                        with self._cache_lock:
+                            self._prompt_cache[cache_key] = txt_feat
 
                     img_feat = None
                     if hasattr(mc, "encode_image"):

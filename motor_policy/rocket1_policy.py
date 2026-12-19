@@ -99,9 +99,9 @@ def _undiscretize_mu_law_bin(
     *,
     camera_maxval: float = 10.0,
     camera_binsize: float = 2.0,
-    mu: float = 5.0,
+    mu: float = 10.0,
 ) -> float:
-    """Invert MineStudio CameraQuantizer mu-law quantization for a single bin index in [0..10]."""
+    """Invert MineStudio/VPT CameraQuantizer mu-law quantization (camera_mu=10) for bin in [0..10]."""
     clipped = max(0, min(10, int(bin_idx)))
     xy = (float(clipped) * camera_binsize - camera_maxval) / camera_maxval
     if abs(xy) < 1e-12:
@@ -111,7 +111,10 @@ def _undiscretize_mu_law_bin(
 
 
 def _undiscretize_camera_idx(cam_idx: int) -> tuple[float, float]:
-    """Decode MineStudio factored camera index [0..120] -> ``(dy, dx)`` degrees."""
+    """Decode MineStudio factored camera index [0..120] -> ``(dy, dx)`` degrees.
+
+    Sign convention matches Minecraft: ``dy > 0`` looks down (+pitch), ``dx > 0`` turns right (+yaw).
+    """
     clipped = max(0, min(120, int(cam_idx)))
     bin_y = clipped // 11
     bin_x = clipped % 11
@@ -123,7 +126,11 @@ def _undiscretize_camera_idx(cam_idx: int) -> tuple[float, float]:
 def decode_minestudio_action(
     raw: Optional[Mapping[str, Any]], *, timestamp_ns: int, tier: ActionTier, reason: str
 ) -> HidAction:
-    """Convert MineStudio factored or flat action dict into typed ``HidAction``."""
+    """Convert MineStudio factored or flat action dict into typed ``HidAction``.
+
+    Camera convention: MineStudio/VPT ``camera`` is ``[pitch_deg, yaw_deg]`` ->
+    ``HidAction(dy=pitch_deg, dx=yaw_deg)`` where ``dy > 0`` looks down and ``dx > 0`` turns right.
+    """
     if not raw:
         return HidAction(timestamp_ns=timestamp_ns, tier=tier, reason=reason)
 
@@ -275,7 +282,11 @@ class Rocket1Policy:
             finally:
                 timm.create_model = orig_create
 
-        model = load_with_safetensor_recovery(self.checkpoint, _do_load)
+        model = load_with_safetensor_recovery(
+            self.checkpoint,
+            _do_load,
+            extra_repo_ids=("timm/vit_base_patch16_224.dino",),
+        )
         if self.scheduler.cuda_active and hasattr(model, "to"):
             model = model.to(device="cuda")
         if hasattr(model, "eval"):

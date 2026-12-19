@@ -84,6 +84,7 @@ class MiniAgiApp:
     flight_recorder: Optional[FlightRecorder] = None
     steve_cond_scale: float = 4.0
     policy_hz: float = 20.0
+    progress_score_hz: float = 1.0
     default_goal_duration_s: Optional[float] = 20.0
     live_ticks_executed: int = field(default=0, init=False)
     _degraded_ml: set[str] = field(default_factory=set, init=False)
@@ -209,13 +210,19 @@ class MiniAgiApp:
                         self._last_policy_ns = now_ns
                     except Exception as exc:
                         self._degrade_ml_component("steve1", exc)
-                # Visual progress scoring is strictly non-fatal and must never degrade STEVE-1.
+                # Visual progress scoring runs asynchronously at <= 1 Hz so 20 Hz ticks never block.
                 if "steve1" not in self._degraded_ml:
                     try:
+                        min_score_interval_s = max(1.0, 1.0 / max(0.1, self.progress_score_hz))
                         progress_score = float(
-                            self.steve1.score_visual_progress(rgb, goal.text_prompt)
+                            self.steve1.request_visual_progress_async(
+                                rgb,
+                                goal.text_prompt,
+                                now_ns=now_ns,
+                                min_interval_s=min_score_interval_s,
+                            )
                         )
-                        if self.adapter is not None:
+                        if self.adapter is not None and progress_score > 0.0:
                             self.adapter.record_progress(goal.goal_id, progress_score)
                     except Exception:
                         progress_score = 0.0
@@ -336,6 +343,22 @@ class MiniAgiApp:
 
         ipc.open_shm()
         ipc_status = "shm_open"
+
+        # Pre-load & warm up GPU models once before the 20 Hz tick loop so the first command has zero stall.
+        if self.mode == "full":
+            for ml_name, ml_obj in (
+                ("dino", self.dino),
+                ("rocket1", self.rocket1),
+                ("steve1", self.steve1),
+            ):
+                if ml_obj is None or ml_name in self._degraded_ml:
+                    continue
+                if getattr(ml_obj, "_backend", None) is not None:
+                    continue
+                try:
+                    ml_obj.load()
+                except Exception as exc:
+                    self._degrade_ml_component(ml_name, exc)
 
         # Start lazy telemetry dashboard in a daemon thread (non-fatal if port is busy).
         uv_server: Any = None
@@ -693,6 +716,8 @@ class MiniAgiApp:
                 pass
         if self.flight_recorder is not None:
             self.flight_recorder.close()
+        if self.steve1 is not None:
+            self.steve1.close()
         if self.memory_store is not None:
             self.memory_store.close()
 
@@ -712,6 +737,7 @@ def build_app(
     dino_backend: Optional[Callable[..., np.ndarray]] = None,
     steve_cond_scale: float = 4.0,
     policy_hz: float = 20.0,
+    progress_score_hz: float = 1.0,
     default_goal_duration_s: Optional[float] = 20.0,
     flight_recorder: Optional[FlightRecorder] = None,
     flight_log_path: Optional[Path] = None,
@@ -785,6 +811,12 @@ def build_app(
             recorder.record_goal_change(clk.now_ns(), bb.snapshot().active_goal)
         return stopped, detail
 
+    def _handle_set_goal(goal: Any) -> tuple[bool, str]:
+        accepted, reason = watcher.request_goal_change(goal, is_emergency=False)
+        if accepted and goal.mode == GoalMode.SEMANTIC_STEVE and steve1 is not None:
+            steve1.prewarm_prompt(goal.text_prompt)
+        return accepted, reason
+
     if mode == "mock":
         mock_world = SyntheticWorldSim(clk)
         mock_audio = MockSvcAudioEngine(clk)
@@ -798,7 +830,7 @@ def build_app(
     else:
         tool_router = ExecutiveToolRouter(
             clk,
-            on_set_goal=lambda g: watcher.request_goal_change(g, is_emergency=False),
+            on_set_goal=_handle_set_goal,
             on_stop_action=_handle_stop_action,
             on_set_plan=watcher.set_plan,
             on_search_memory=lambda q, lim: [
@@ -865,6 +897,7 @@ def build_app(
         flight_recorder=recorder,
         steve_cond_scale=float(steve_cond_scale),
         policy_hz=clamped_policy_hz,
+        progress_score_hz=min(1.0, max(0.1, float(progress_score_hz))),
         default_goal_duration_s=effective_default_dur,
     )
     app_ref.append(app)
